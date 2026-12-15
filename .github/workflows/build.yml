@@ -29,6 +29,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Clean up the tag input
+        run: |
+          # A stray space or newline typed into the tag box makes GitHub reject the release.
+          clean="$(echo "$TAG" | tr -d '[:space:]')"
+          if [ -z "$clean" ]; then echo "::error::The tag is empty"; exit 1; fi
+          echo "TAG=$clean" >> "$GITHUB_ENV"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
