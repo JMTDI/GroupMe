@@ -28,6 +28,7 @@ data class ConversationEntity(
     val unread: Int = 0,
     /** Direct chats can only be hidden locally; > 0 means hidden until a newer message arrives. */
     val hiddenAt: Long = 0,
+    val pinned: Boolean = false,
 )
 
 /**
@@ -60,6 +61,9 @@ data class MessageEntity(
     val images: String,
     val likedBy: String,
     val system: Boolean,
+    val pollId: String? = null,
+    /** One reaction per line: the emoji, a tab, then the comma-separated user ids. */
+    val reactions: String = "",
 ) {
     fun imageList(): List<String> = if (images.isBlank()) emptyList() else images.split("\n")
     fun likeList(): List<String> = if (likedBy.isBlank()) emptyList() else likedBy.split(",")
@@ -68,7 +72,7 @@ data class MessageEntity(
 
 @Dao
 interface ConversationDao {
-    @Query("SELECT * FROM conversations WHERE hiddenAt = 0 ORDER BY lastAt DESC")
+    @Query("SELECT * FROM conversations WHERE hiddenAt = 0 ORDER BY pinned DESC, lastAt DESC")
     fun observeAll(): Flow<List<ConversationEntity>>
 
     @Query("SELECT * FROM conversations WHERE convKey = :key")
@@ -88,6 +92,15 @@ interface ConversationDao {
 
     @Query("UPDATE conversations SET unread = 0 WHERE convKey = :key")
     suspend fun markRead(key: String)
+
+    @Query("UPDATE conversations SET pinned = :pinned WHERE convKey = :key")
+    suspend fun setPinned(key: String, pinned: Boolean)
+
+    @Query("UPDATE conversations SET unread = 0")
+    suspend fun markAllRead()
+
+    @Query("UPDATE conversations SET name = :name WHERE convKey = :key")
+    suspend fun rename(key: String, name: String)
 
     @Query("UPDATE conversations SET muted = :muted WHERE convKey = :key")
     suspend fun setMuted(key: String, muted: Boolean)
@@ -138,6 +151,19 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE convKey = :key")
     suspend fun deleteFor(key: String)
 
+    @Query("UPDATE messages SET text = :text WHERE id = :id")
+    suspend fun setText(id: String, text: String)
+
+    @Query("DELETE FROM messages WHERE id = :id")
+    suspend fun delete(id: String)
+
+    /** Stored messages newer than the read cursor, not sent by me and not system notices. */
+    @Query("SELECT COUNT(*) FROM messages WHERE convKey = :key AND CAST(id AS INTEGER) > CAST(:readId AS INTEGER) AND senderId != :me AND system = 0")
+    suspend fun countUnreadAfter(key: String, readId: String, me: String): Int
+
+    @Query("UPDATE messages SET reactions = :reactions WHERE id = :id")
+    suspend fun setReactions(id: String, reactions: String)
+
     @Query("UPDATE messages SET likedBy = :likedBy WHERE id = :id")
     suspend fun setLikes(id: String, likedBy: String)
 
@@ -145,11 +171,20 @@ interface MessageDao {
     suspend fun search(q: String): List<MessageEntity>
 }
 
-@Database(entities = [ConversationEntity::class, MessageEntity::class, ContactEntity::class], version = 4, exportSchema = false)
+@Database(entities = [ConversationEntity::class, MessageEntity::class, ContactEntity::class], version = 5, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun conversations(): ConversationDao
     abstract fun messages(): MessageDao
     abstract fun contacts(): ContactDao
+}
+
+/** v4 -> v5: pinned chats and poll messages. */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE messages ADD COLUMN pollId TEXT")
+        db.execSQL("ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''")
+    }
 }
 
 /** v3 -> v4: locally hidden direct chats. Keeps everything else, including saved contacts. */

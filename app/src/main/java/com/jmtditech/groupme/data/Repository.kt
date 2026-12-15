@@ -5,9 +5,12 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.HttpException
@@ -62,6 +65,23 @@ class Repository(
         val groups = pages { api.groups(it, 50).response.orEmpty() }
         val chats = pages { api.chats(it, 50).response.orEmpty() }
 
+        val openKey = if (AppState.foreground) AppState.openConvKey else null
+        // Read positions and pinned chats come from their own endpoints; if either fails keep what we had.
+        val receipts = runCatching { api.readReceipts().response?.receipts.orEmpty() }.getOrNull()
+            ?.associate { it.conversationId to it.lastReadMessageId }
+        val pinnedKeys = runCatching { api.pinnedConversations().response?.ids }.getOrNull()?.map { id ->
+            if ('+' in id) "d:" + id.split('+').first { it != myId } else "g:$id"
+        }?.toSet()
+        // Like the official app: with no server count, count the stored messages after the read cursor.
+        suspend fun unreadOf(key: String, convId: String, lastId: String?, lastIsMine: Boolean, server: Int?, old: Int?): Int {
+            if (key == openKey) return 0
+            if (server != null) return server
+            val read = receipts?.get(convId)
+            return if (lastId != null && read != null) {
+                if (read == lastId || lastIsMine) 0
+                else maxOf(db.messages().countUnreadAfter(key, read, myId), 1)
+            } else old ?: 0
+        }
         val list = groups.map { g ->
             val key = "g:${g.id}"
             val p = g.messages?.preview
@@ -76,7 +96,8 @@ class Repository(
                 convKey = key, type = GROUP, targetId = g.id,
                 name = g.name ?: "Group", imageUrl = g.imageUrl, lastText = preview,
                 lastAt = g.messages?.lastMessageCreatedAt?.takeIf { it > 0 } ?: g.updatedAt,
-                muted = old?.muted ?: false, unread = old?.unread ?: 0,
+                muted = old?.muted ?: false, pinned = pinnedKeys?.contains(key) ?: old?.pinned ?: false,
+                unread = unreadOf(key, g.id, g.messages?.lastMessageId, false, g.unreadCount, old?.unread),
             )
         } + chats.map { c ->
             val key = "d:${c.otherUser.id}"
@@ -88,7 +109,11 @@ class Repository(
                 imageUrl = c.otherUser.avatarUrl ?: c.otherUser.imageUrl,
                 lastText = last?.let { it.text?.takeIf { t -> t.isNotBlank() } ?: if (it.attachments.isNotEmpty()) "[image]" else "" } ?: "",
                 lastAt = last?.createdAt ?: c.updatedAt,
-                muted = old?.muted ?: false, unread = old?.unread ?: 0,
+                muted = old?.muted ?: false, pinned = pinnedKeys?.contains(key) ?: old?.pinned ?: false,
+                unread = unreadOf(
+                    key, listOf(myId, c.otherUser.id).sortedBy { it.toLongOrNull() ?: 0L }.joinToString("+"),
+                    last?.id, last?.sender == myId, c.unreadCount, old?.unread,
+                ),
                 // Hidden locally until a newer message shows up.
                 hiddenAt = old?.hiddenAt?.takeIf { it > 0 && (last?.createdAt ?: c.updatedAt) <= it } ?: 0,
             )
@@ -109,9 +134,38 @@ class Repository(
         if (keys.isNotEmpty()) db.conversations().deleteNotIn(keys)
     }
 
-    suspend fun setMuted(convKey: String, muted: Boolean) = db.conversations().setMuted(convKey, muted)
+    /** Muting is always applied on this device; for groups GroupMe is asked to mute your membership too. */
+    suspend fun setMuted(c: ConversationEntity, muted: Boolean) = withContext(Dispatchers.IO) {
+        db.conversations().setMuted(c.convKey, muted)
+        if (c.type == GROUP) {
+            val r = if (muted) api.muteGroup(c.targetId, MuteBody()) else api.unmuteGroup(c.targetId)
+            if (!r.isSuccessful) error("Muted on this device only: GroupMe answered HTTP ${r.code()}")
+        }
+    }
+
+    suspend fun markAllRead() = withContext(Dispatchers.IO) {
+        val r = api.markAllRead()
+        db.conversations().markAllRead()
+        androidx.core.app.NotificationManagerCompat.from(ctx).cancelAll()
+        if (!r.isSuccessful) error("Marked read on this device only: GroupMe answered HTTP ${r.code()}")
+    }
+
+    suspend fun clearHistory(c: ConversationEntity) = withContext(Dispatchers.IO) {
+        val r = if (c.type == GROUP) api.clearGroupHistory(c.targetId) else api.clearDirectHistory(c.targetId)
+        if (!r.isSuccessful) throw HttpException(r)
+        db.messages().deleteFor(c.convKey)
+        db.conversations().bump(c.convKey, "", System.currentTimeMillis() / 1000, 0)
+    }
+
+    suspend fun block(c: ConversationEntity, blocked: Boolean) = withContext(Dispatchers.IO) {
+        val r = if (blocked) api.block(myId, c.targetId) else api.unblock(myId, c.targetId)
+        if (!r.isSuccessful) throw HttpException(r)
+    }
 
     // ------------------------------------------------------------ messages
+
+    private fun encodeReactions(list: List<ReactionDto>): String = list.filter { !it.code.isNullOrBlank() }
+        .joinToString("\n") { "${it.code}\t${it.userIds.joinToString(",")}" }
 
     private fun MessageDto.toEntity(convKey: String): MessageEntity {
         val imgs = attachments.filter { it.type == "image" && !it.url.isNullOrBlank() }.mapNotNull { it.url }
@@ -121,6 +175,8 @@ class Repository(
             id = id, convKey = convKey, createdAt = createdAt, senderId = sender,
             name = name.orEmpty(), avatarUrl = avatarUrl, text = body,
             images = imgs.joinToString("\n"), likedBy = favoritedBy.joinToString(","), system = system,
+            pollId = attachments.firstOrNull { it.type == "poll" }?.pollId,
+            reactions = encodeReactions(reactions),
         )
     }
 
@@ -264,11 +320,13 @@ class Repository(
     }
 
     /**
-     * Groups: leave (or, creator only, delete for everyone). Direct chats: GroupMe's API has no way to delete
-     * them, so they are hidden in this app until a newer message arrives.
+     * Groups: leave (or, creator only, delete for everyone). Direct chats: deleted through DELETE /chats/{id};
+     * they are also hidden in this app until a newer message arrives.
      */
     suspend fun removeConversation(c: ConversationEntity, forEveryone: Boolean) = withContext(Dispatchers.IO) {
         if (c.type == DM) {
+            val r = api.deleteChat(c.targetId)
+            if (!r.isSuccessful && r.code() != 404 && r.code() != 405) throw HttpException(r)
             db.conversations().hide(c.convKey, System.currentTimeMillis() / 1000)
             db.messages().deleteFor(c.convKey)
             androidx.core.app.NotificationManagerCompat.from(ctx).cancel(c.convKey.hashCode())
@@ -276,7 +334,6 @@ class Repository(
             val r = api.destroyGroup(c.targetId)
             when {
                 r.code() == 403 || r.code() == 401 -> error("Only the group's creator can delete it for everyone.")
-                r.code() == 404 || r.code() == 405 -> error("GroupMe doesn't allow deleting this group from the API. Leave it instead.")
                 !r.isSuccessful -> throw HttpException(r)
             }
             removeLocal(c.convKey)
@@ -286,7 +343,8 @@ class Repository(
                 error("You created this group, so you can't leave it. Delete it for everyone instead.")
             }
             val membershipId = g.members.firstOrNull { it.userId == myId }?.id ?: error("Could not find your membership")
-            val r = api.removeMember(c.targetId, membershipId)
+            var r = api.leaveGroup(c.targetId, membershipId)
+            if (!r.isSuccessful) r = api.removeMember(c.targetId, membershipId)
             if (!r.isSuccessful) throw HttpException(r)
             removeLocal(c.convKey)
         }
@@ -409,6 +467,291 @@ class Repository(
         db.messages().setLikes(m.id, likes.joinToString(","))
     }
 
+    // ------------------------------------------------ message actions
+
+    private fun ensureOk(r: retrofit2.Response<Unit>) {
+        if (!r.isSuccessful) throw HttpException(r)
+    }
+
+    suspend fun editMessage(m: MessageEntity, text: String) = withContext(Dispatchers.IO) {
+        val c = db.conversations().get(m.convKey) ?: error("Conversation not found")
+        // GroupMe may treat an empty attachment list as "remove them", so only send it for text-only messages.
+        val body = EditMessageBody(text, if (m.images.isBlank() && m.pollId == null) emptyList() else null)
+        ensureOk(
+            if (c.type == GROUP) api.editGroupMessage(c.targetId, m.id, body)
+            else api.editDirectMessage(likeConversationId(c), m.id, body)
+        )
+        db.messages().setText(m.id, text)
+    }
+
+    suspend fun deleteMessage(c: ConversationEntity, m: MessageEntity) = withContext(Dispatchers.IO) {
+        ensureOk(api.deleteMessage(likeConversationId(c), m.id))
+        db.messages().delete(m.id)
+    }
+
+    suspend fun setPinned(c: ConversationEntity, m: MessageEntity, pinned: Boolean) = withContext(Dispatchers.IO) {
+        val conv = likeConversationId(c)
+        ensureOk(if (pinned) api.pinMessage(conv, m.id) else api.unpinMessage(conv, m.id))
+    }
+
+    suspend fun pinned(c: ConversationEntity): List<MessageEntity> = withContext(Dispatchers.IO) {
+        val body = if (c.type == GROUP) api.pinnedGroup(c.targetId) else api.pinnedDirect(c.targetId)
+        body.response.objects().mapNotNull {
+            runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull()?.toEntity(c.convKey)
+        }
+    }
+
+    suspend fun react(c: ConversationEntity, m: MessageEntity, emoji: String) = withContext(Dispatchers.IO) {
+        val all = api.react(likeConversationId(c), m.id, ReactionBody(LikeIcon("unicode", emoji))).response?.reactions
+        if (all != null) db.messages().setReactions(m.id, encodeReactions(all))
+    }
+
+    /** Reactions arrive inside the message itself; one readable line each, e.g. "👍 3 (you)". */
+    fun reactions(m: MessageEntity): List<String> = m.reactions.lines().filter { it.isNotBlank() }.map { line ->
+        val emoji = line.substringBefore('\t')
+        val ids = line.substringAfter('\t', "").split(',').filter { it.isNotBlank() }
+        "$emoji ${ids.size}" + if (myId in ids) " (you)" else ""
+    }
+
+    // --------------------------------------------------- group management
+
+    class NamedItem(val id: String, val label: String)
+
+    suspend fun groupDetails(c: ConversationEntity): GroupDto = withContext(Dispatchers.IO) {
+        api.group(c.targetId).response ?: error("Could not load the group")
+    }
+
+    suspend fun renameGroup(c: ConversationEntity, name: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.updateGroup(c.targetId, UpdateGroupBody(name = name)))
+        db.conversations().rename(c.convKey, name)
+    }
+
+    suspend fun setNickname(c: ConversationEntity, nickname: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.updateNickname(c.targetId, NicknameBody(NicknameChange(nickname))))
+    }
+
+    suspend fun setAdmin(c: ConversationEntity, membershipId: String, admin: Boolean) = withContext(Dispatchers.IO) {
+        ensureOk(api.updateMemberRole(c.targetId, membershipId, RoleBody(if (admin) "admin" else "user")))
+    }
+
+    suspend fun removeMember(c: ConversationEntity, membershipId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.removeMember(c.targetId, membershipId))
+    }
+
+    suspend fun transferOwnership(c: ConversationEntity, newOwnerUserId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.changeOwner(ChangeOwnersBody(listOf(OwnerChange(c.targetId, newOwnerUserId)))))
+    }
+
+    suspend fun resetShareLink(c: ConversationEntity): String? = withContext(Dispatchers.IO) {
+        ensureOk(api.resetShareLink(c.targetId))
+        api.group(c.targetId).response?.shareUrl
+    }
+
+    suspend fun pendingMembers(c: ConversationEntity): List<NamedItem> = withContext(Dispatchers.IO) {
+        api.pendingMembers(c.targetId).response.objects().mapNotNull { o ->
+            val id = o.str("id") ?: o.str("membership_id") ?: return@mapNotNull null
+            val label = o.str("nickname") ?: o.str("name")
+                ?: (o["user"] as? JsonObject)?.str("name") ?: id
+            NamedItem(id, label)
+        }
+    }
+
+    suspend fun answerPending(c: ConversationEntity, membershipId: String, approve: Boolean) = withContext(Dispatchers.IO) {
+        val id = membershipId.toLongOrNull() ?: error("Bad membership id")
+        ensureOk(api.approveMembers(c.targetId, ApprovalBody(if (approve) "approve" else "deny", listOf(id))))
+    }
+
+    suspend fun formerGroups(): List<GroupDto> = withContext(Dispatchers.IO) {
+        api.formerGroups().response.objects().mapNotNull {
+            runCatching { json.decodeFromJsonElement(GroupDto.serializer(), it) }.getOrNull()
+        }
+    }
+
+    suspend fun rejoinGroup(id: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.rejoinGroup(id))
+        refreshConversations()
+    }
+
+    /** Accepts a share link such as https://groupme.com/join_group/<id>/<token>; returns the new chat's key. */
+    suspend fun joinByLink(link: String): String = withContext(Dispatchers.IO) {
+        val m = Regex("join_group/(\\d+)/([A-Za-z0-9]+)").find(link) ?: error("That doesn't look like a GroupMe invite link")
+        val (id, token) = m.destructured
+        ensureOk(api.joinGroup(id, JoinBody(token)))
+        refreshConversations()
+        "g:$id"
+    }
+
+    /** The first array of objects in a response, whether it is the response itself or nested one level down. */
+    private fun JsonElement?.objects(): List<JsonObject> = when (this) {
+        is JsonArray -> filterIsInstance<JsonObject>()
+        is JsonObject -> values.firstNotNullOfOrNull { it as? JsonArray }?.filterIsInstance<JsonObject>().orEmpty()
+        else -> emptyList()
+    }
+
+    // ------------------------------------- read receipts, pinned chats, profile
+
+    private fun conversationIdFor(c: ConversationEntity): String = likeConversationId(c)
+
+    /** Tells GroupMe how far you have read; failures are ignored because it only affects unread badges. */
+    suspend fun sendReadReceipt(c: ConversationEntity, messageId: String) = withContext(Dispatchers.IO) {
+        // The web client sends both forms back to back; the v3 one is what notifies the other person.
+        runCatching { api.readReceipt(conversationIdFor(c), ReadReceiptBody(messageId)) }
+        runCatching { api.readReceiptV3(conversationIdFor(c)) }
+        Unit
+    }
+
+    suspend fun setConversationPinned(c: ConversationEntity, pinned: Boolean) = withContext(Dispatchers.IO) {
+        db.conversations().setPinned(c.convKey, pinned)
+        val ids = db.conversations().getAll().filter { it.pinned }.map { conversationIdFor(it) }
+        val r = api.pinConversations(PinnedConversationsBody(ids))
+        if (!r.isSuccessful) error("Pinned on this device only: GroupMe answered HTTP ${r.code()}")
+    }
+
+    suspend fun updateProfile(name: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.updateProfile(myId, ProfileBody(ProfileName(name))))
+        prefs.token?.let { prefs.saveSession(it, myId, name) }
+    }
+
+    // ------------------------------------------------------ ban / unban
+
+    suspend fun banMember(c: ConversationEntity, membershipId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.banMember(c.targetId, membershipId))
+    }
+
+    suspend fun unbanMember(c: ConversationEntity, membershipId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.unbanMember(c.targetId, membershipId))
+    }
+
+    suspend fun inactiveMembers(c: ConversationEntity): List<NamedItem> = withContext(Dispatchers.IO) {
+        api.inactiveMembers(c.targetId).response.objects().mapNotNull { o ->
+            val id = o.str("id") ?: o.str("membership_id") ?: return@mapNotNull null
+            val state = o.str("state")?.replace('_', ' ')?.let { " ($it)" }.orEmpty()
+            NamedItem(id, (o.str("nickname") ?: o.str("name") ?: id) + state)
+        }
+    }
+
+    // ------------------------------------------------------------ polls
+
+    class PollOption(val id: String, val title: String, val votes: Int)
+    class PollInfo(val id: String, val subject: String, val options: List<PollOption>)
+
+    /** The poll appears in the chat as a message once GroupMe has created it. */
+    suspend fun createPoll(c: ConversationEntity, subject: String, options: List<String>) = withContext(Dispatchers.IO) {
+        val expires = System.currentTimeMillis() / 1000 + 24 * 3600
+        ensureOk(
+            api.createPoll(
+                conversationIdFor(c),
+                CreatePollBody(subject, options.map { PollOptionBody(it) }, expires, "single", "public"),
+            )
+        )
+    }
+
+    suspend fun poll(c: ConversationEntity, id: String): PollInfo = withContext(Dispatchers.IO) {
+        val root = api.poll(conversationIdFor(c), id).response as? JsonObject ?: error("Could not load the poll")
+        val wrapped = root["poll"] as? JsonObject ?: root
+        // Every poll is nested one level deeper, under "data".
+        val p = wrapped["data"] as? JsonObject ?: wrapped
+        val options = (p["options"] as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty().mapNotNull { o ->
+            val oid = o.str("id") ?: return@mapNotNull null
+            PollOption(oid, o.str("title").orEmpty(), o.int("votes") ?: 0)
+        }
+        PollInfo(id, p.str("subject").orEmpty(), options)
+    }
+
+    suspend fun vote(c: ConversationEntity, pollId: String, optionId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.votePoll(conversationIdFor(c), pollId, optionId))
+    }
+
+    suspend fun endPoll(c: ConversationEntity, pollId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.endPoll(conversationIdFor(c), pollId))
+    }
+
+    // ----------------------------------------------------------- events
+
+    suspend fun events(c: ConversationEntity): List<NamedItem> = withContext(Dispatchers.IO) {
+        api.events(conversationIdFor(c)).response.objects().mapNotNull { o ->
+            val id = o.str("event_id") ?: o.str("id") ?: return@mapNotNull null
+            val start = o.str("start_at")?.take(16)?.replace('T', ' ').orEmpty()
+            NamedItem(id, (o.str("name") ?: "Event") + if (start.isNotBlank()) " ($start)" else "")
+        }
+    }
+
+    /** [start] is local time written as "yyyy-MM-dd HH:mm"; the event lasts one hour. */
+    suspend fun createEvent(c: ConversationEntity, name: String, start: String, description: String) =
+        withContext(Dispatchers.IO) {
+            val zone = java.time.ZoneId.systemDefault()
+            val begin = try {
+                java.time.LocalDateTime.parse(
+                    start.trim().replace(' ', 'T'),
+                    java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME,
+                ).atZone(zone)
+            } catch (e: java.time.format.DateTimeParseException) {
+                error("Write the start as 2026-12-31 18:30")
+            }
+            val fmt = java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME
+            ensureOk(
+                api.createEvent(
+                    conversationIdFor(c),
+                    CreateEventBody(
+                        name = name, startAt = begin.format(fmt), endAt = begin.plusHours(1).format(fmt),
+                        isAllDay = false, endAtSet = true, timezone = zone.id, description = description.ifBlank { null },
+                        scheduledCall = false, reminders = emptyList(),
+                    ),
+                )
+            )
+        }
+
+    suspend fun deleteEvent(c: ConversationEntity, eventId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.deleteEvent(conversationIdFor(c), eventId))
+    }
+
+    suspend fun rsvp(c: ConversationEntity, eventId: String, going: Boolean) = withContext(Dispatchers.IO) {
+        ensureOk(api.rsvp(conversationIdFor(c), eventId, going))
+    }
+
+    // ----------------------------------------------------------- topics
+
+    suspend fun topics(c: ConversationEntity): List<NamedItem> = withContext(Dispatchers.IO) {
+        api.topics(c.targetId).response.objects().mapNotNull { o ->
+            val id = o.str("id") ?: o.str("topic_id") ?: return@mapNotNull null
+            NamedItem(id, o.str("topic") ?: o.str("name") ?: "Topic")
+        }
+    }
+
+    suspend fun createTopic(c: ConversationEntity, name: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.createTopic(c.targetId, TopicBody(name)))
+    }
+
+    suspend fun renameTopic(c: ConversationEntity, topicId: String, name: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.renameTopic(c.targetId, topicId, TopicBody(name)))
+    }
+
+    suspend fun deleteTopic(c: ConversationEntity, topicId: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.deleteTopic(c.targetId, topicId))
+    }
+
+    suspend fun muteTopic(c: ConversationEntity, topicId: String, muted: Boolean) = withContext(Dispatchers.IO) {
+        ensureOk(
+            if (muted) api.muteTopic(c.targetId, topicId, MuteBody())
+            else api.unmuteTopic(c.targetId, topicId)
+        )
+    }
+
+    // ------------------------------------------------- gallery and albums
+
+    /** Image links found in the conversation's gallery. */
+    suspend fun gallery(c: ConversationEntity): List<String> = withContext(Dispatchers.IO) {
+        api.gallery(conversationIdFor(c)).response.objects().flatMap { o ->
+            val atts = (o["attachments"] as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
+                .mapNotNull { it.str("url") }
+            atts.ifEmpty { listOfNotNull(o.str("url") ?: o.str("picture_url")) }
+        }
+    }
+
+    suspend fun createAlbum(c: ConversationEntity, name: String) = withContext(Dispatchers.IO) {
+        ensureOk(api.createAlbum(conversationIdFor(c), TitleBody(name)))
+    }
+
     // ----------------------------------------------------------- search
 
     suspend fun search(q: String): List<Pair<ConversationEntity?, MessageEntity>> = withContext(Dispatchers.IO) {
@@ -420,6 +763,7 @@ class Repository(
     // --------------------------------------------------------------- push
 
     private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
+    private fun JsonObject.int(k: String): Int? = (this[k] as? JsonPrimitive)?.intOrNull
 
     /** Handle a Faye data payload; returns (conversation, message) if a new incoming message was stored. */
     suspend fun handlePush(data: JsonObject): Pair<ConversationEntity, MessageEntity>? = withContext(Dispatchers.IO) {

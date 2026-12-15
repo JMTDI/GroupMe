@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.jmtditech.groupme.BuildConfig
 import com.jmtditech.groupme.data.ContactEntity
 import com.jmtditech.groupme.data.ConversationEntity
+import com.jmtditech.groupme.data.GroupDto
 import com.jmtditech.groupme.data.MessageEntity
 import com.jmtditech.groupme.data.Repository
 import com.jmtditech.groupme.data.ServiceLocator
@@ -103,6 +104,72 @@ class MainViewModel : ViewModel() {
                 errors.tryEmit(e.message ?: "Could not remove this chat")
             } finally {
                 removing.value = false
+            }
+        }
+    }
+
+    fun updateProfile(name: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                sl.repo.updateProfile(name)
+                onDone()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors.tryEmit(e.message ?: "Could not update your profile")
+            }
+        }
+    }
+
+    fun markAllRead() {
+        viewModelScope.launch {
+            try {
+                sl.repo.markAllRead()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors.tryEmit(e.message ?: "Could not mark chats as read")
+            }
+        }
+    }
+
+    val former = MutableStateFlow<List<GroupDto>?>(null)
+
+    fun loadFormerGroups() {
+        former.value = null
+        viewModelScope.launch {
+            try {
+                former.value = sl.repo.formerGroups()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                former.value = emptyList()
+                errors.tryEmit(e.message ?: "Could not load former groups")
+            }
+        }
+    }
+
+    fun rejoin(group: GroupDto, onDone: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                sl.repo.rejoinGroup(group.id)
+                onDone("g:" + group.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors.tryEmit(e.message ?: "Could not rejoin the group")
+            }
+        }
+    }
+
+    fun joinByLink(link: String, onDone: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                onDone(sl.repo.joinByLink(link))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors.tryEmit(e.message ?: "Could not join the group")
             }
         }
     }
@@ -260,6 +327,13 @@ class ChatViewModel(private val convKey: String) : ViewModel() {
         sl.db.messages().observeDesc(convKey).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val sending = MutableStateFlow(false)
+    val events = MutableStateFlow<List<Repository.NamedItem>?>(null)
+    val topics = MutableStateFlow<List<Repository.NamedItem>?>(null)
+    val banned = MutableStateFlow<List<Repository.NamedItem>?>(null)
+    val gallery = MutableStateFlow<List<String>?>(null)
+    val poll = MutableStateFlow<Repository.PollInfo?>(null)
+    val pinned = MutableStateFlow<List<MessageEntity>>(emptyList())
+    val reactions = MutableStateFlow<List<String>?>(null)
     val loadingOlder = MutableStateFlow(false)
     val errors = MutableSharedFlow<String>(extraBufferCapacity = 4)
     private var exhausted = false
@@ -268,6 +342,12 @@ class ChatViewModel(private val convKey: String) : ViewModel() {
 
     init {
         viewModelScope.launch { conv.collect { if (it != null) lastConv = it } }
+        viewModelScope.launch {
+            val c = sl.db.conversations().get(convKey) ?: return@launch
+            if (c.type == Repository.DM && c.lastAt == 0L) return@launch
+            lastConv = lastConv ?: c
+            refreshPinned()
+        }
         viewModelScope.launch {
             sl.db.conversations().markRead(convKey)
             Notifier.cancel(sl.appContext, convKey)
@@ -345,7 +425,250 @@ class ChatViewModel(private val convKey: String) : ViewModel() {
 
     fun toggleMute() {
         val c = conv.value ?: return
-        viewModelScope.launch { sl.repo.setMuted(convKey, !c.muted) }
+        op("Could not update mute") { sl.repo.setMuted(c, !c.muted) }
+    }
+
+    /** Runs [block], reporting any failure on [errors]. */
+    private fun op(fallback: String, block: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors.tryEmit(e.message ?: fallback)
+            }
+        }
+    }
+
+    private fun current(): ConversationEntity? = conv.value ?: lastConv
+
+    // ---------------------------------------------------- message actions
+
+    fun refreshPinned() {
+        val c = current() ?: return
+        viewModelScope.launch {
+            try {
+                pinned.value = sl.repo.pinned(c)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Pinned messages are optional; keep whatever is shown.
+            }
+        }
+    }
+
+    fun editMessage(m: MessageEntity, text: String) = op("Could not edit the message") { sl.repo.editMessage(m, text) }
+
+    fun deleteMessage(m: MessageEntity) {
+        val c = current() ?: return
+        op("Could not delete the message") { sl.repo.deleteMessage(c, m) }
+    }
+
+    fun togglePin(m: MessageEntity) {
+        val isPinned = pinned.value.any { it.id == m.id }
+        op(if (isPinned) "Could not unpin the message" else "Could not pin the message") {
+            sl.repo.setPinned(current() ?: return@op, m, !isPinned)
+            pinned.value = if (isPinned) pinned.value.filter { it.id != m.id } else pinned.value + m
+            refreshPinned()
+        }
+    }
+
+    fun react(m: MessageEntity, emoji: String) {
+        val c = current() ?: return
+        op("Could not add the reaction") { sl.repo.react(c, m, emoji) }
+    }
+
+    fun loadReactions(m: MessageEntity) {
+        reactions.value = sl.repo.reactions(m)
+    }
+
+    // ------------------------------------------------------ chat actions
+
+    fun clearHistory() {
+        val c = current() ?: return
+        op("Could not clear the history") { sl.repo.clearHistory(c) }
+    }
+
+    fun block(blocked: Boolean) {
+        val c = current() ?: return
+        op(if (blocked) "Could not block this user" else "Could not unblock this user") {
+            sl.repo.block(c, blocked)
+            errors.tryEmit(if (blocked) "User blocked" else "User unblocked")
+        }
+    }
+
+    fun sendReadReceipt() {
+        val c = current() ?: return
+        val newest = messages.value.firstOrNull() ?: return
+        viewModelScope.launch { sl.repo.sendReadReceipt(c, newest.id) }
+    }
+
+    fun togglePinChat() {
+        val c = current() ?: return
+        op("Could not pin the chat") { sl.repo.setConversationPinned(c, !c.pinned) }
+    }
+
+    // ------------------------------------------------------- polls
+
+    fun createPoll(subject: String, options: List<String>) {
+        val c = current() ?: return
+        op("Could not create the poll") {
+            sl.repo.createPoll(c, subject, options)
+            sl.repo.refreshMessages(c)
+        }
+    }
+
+    fun loadPoll(id: String) {
+        val c = current() ?: return
+        poll.value = null
+        op("Could not load the poll") { poll.value = sl.repo.poll(c, id) }
+    }
+
+    fun vote(pollId: String, optionId: String) {
+        val c = current() ?: return
+        op("Could not vote") { sl.repo.vote(c, pollId, optionId); poll.value = sl.repo.poll(c, pollId) }
+    }
+
+    fun endPoll(pollId: String) {
+        val c = current() ?: return
+        op("Could not end the poll") { sl.repo.endPoll(c, pollId); poll.value = sl.repo.poll(c, pollId) }
+    }
+
+    // ----------------------------------------------------- events
+
+    fun loadEvents() {
+        val c = current() ?: return
+        events.value = null
+        op("Could not load events") { events.value = sl.repo.events(c) }
+    }
+
+    fun createEvent(name: String, start: String, description: String) {
+        val c = current() ?: return
+        op("Could not create the event") { sl.repo.createEvent(c, name, start, description); events.value = sl.repo.events(c) }
+    }
+
+    fun deleteEvent(id: String) {
+        val c = current() ?: return
+        op("Could not delete the event") { sl.repo.deleteEvent(c, id); events.value = sl.repo.events(c) }
+    }
+
+    fun rsvp(id: String, going: Boolean) {
+        val c = current() ?: return
+        op("Could not update your RSVP") { sl.repo.rsvp(c, id, going); errors.tryEmit(if (going) "You're going" else "You're not going") }
+    }
+
+    // ------------------------------------------------------ topics
+
+    fun loadTopics() {
+        val c = current() ?: return
+        topics.value = null
+        op("Could not load topics") { topics.value = sl.repo.topics(c) }
+    }
+
+    fun createTopic(name: String) {
+        val c = current() ?: return
+        op("Could not create the topic") { sl.repo.createTopic(c, name); topics.value = sl.repo.topics(c) }
+    }
+
+    fun renameTopic(id: String, name: String) {
+        val c = current() ?: return
+        op("Could not rename the topic") { sl.repo.renameTopic(c, id, name); topics.value = sl.repo.topics(c) }
+    }
+
+    fun deleteTopic(id: String) {
+        val c = current() ?: return
+        op("Could not delete the topic") { sl.repo.deleteTopic(c, id); topics.value = sl.repo.topics(c) }
+    }
+
+    fun muteTopic(id: String, muted: Boolean) {
+        val c = current() ?: return
+        op("Could not mute the topic") { sl.repo.muteTopic(c, id, muted) }
+    }
+
+    // ------------------------------------------- gallery and albums
+
+    fun loadGallery() {
+        val c = current() ?: return
+        gallery.value = null
+        op("Could not load the gallery") { gallery.value = sl.repo.gallery(c) }
+    }
+
+    fun createAlbum(name: String) {
+        val c = current() ?: return
+        op("Could not create the album") { sl.repo.createAlbum(c, name); errors.tryEmit("Album created") }
+    }
+
+    // ---------------------------------------------------- group management
+
+    fun ban(membershipId: String) {
+        val c = current() ?: return
+        op("Could not ban the member") { sl.repo.banMember(c, membershipId); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun unban(membershipId: String) {
+        val c = current() ?: return
+        op("Could not unban the member") {
+            sl.repo.unbanMember(c, membershipId)
+            banned.value = banned.value?.filter { it.id != membershipId }
+        }
+    }
+
+    fun loadBanned() {
+        val c = current() ?: return
+        banned.value = null
+        op("Could not load removed members") { banned.value = sl.repo.inactiveMembers(c) }
+    }
+
+    val group = MutableStateFlow<GroupDto?>(null)
+    val pending = MutableStateFlow<List<Repository.NamedItem>>(emptyList())
+
+    fun loadGroup() {
+        val c = current() ?: return
+        op("Could not load the group") { group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun renameGroup(name: String) {
+        val c = current() ?: return
+        op("Could not rename the group") { sl.repo.renameGroup(c, name); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun setNickname(nickname: String) {
+        val c = current() ?: return
+        op("Could not change your nickname") { sl.repo.setNickname(c, nickname); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun setAdmin(membershipId: String, admin: Boolean) {
+        val c = current() ?: return
+        op("Could not change the role") { sl.repo.setAdmin(c, membershipId, admin); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun removeMember(membershipId: String) {
+        val c = current() ?: return
+        op("Could not remove the member") { sl.repo.removeMember(c, membershipId); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun transferOwnership(userId: String) {
+        val c = current() ?: return
+        op("Could not transfer ownership") { sl.repo.transferOwnership(c, userId); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun resetShareLink() {
+        val c = current() ?: return
+        op("Could not reset the share link") { sl.repo.resetShareLink(c); group.value = sl.repo.groupDetails(c) }
+    }
+
+    fun loadPending() {
+        val c = current() ?: return
+        op("Could not load join requests") { pending.value = sl.repo.pendingMembers(c) }
+    }
+
+    fun answerPending(id: String, approve: Boolean) {
+        val c = current() ?: return
+        op("Could not answer the request") {
+            sl.repo.answerPending(c, id, approve)
+            pending.value = pending.value.filter { it.id != id }
+        }
     }
 }
 

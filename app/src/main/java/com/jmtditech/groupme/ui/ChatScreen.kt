@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material3.CircularProgressIndicator
@@ -100,6 +101,23 @@ fun ChatScreen(convKey: String, onBack: () -> Unit) {
     var image by remember { mutableStateOf<Uri?>(null) }
     var selected by remember { mutableStateOf<MessageEntity?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<MessageEntity?>(null) }
+    var deleting by remember { mutableStateOf<MessageEntity?>(null) }
+    var reacting by remember { mutableStateOf<MessageEntity?>(null) }
+    var seeReactions by remember { mutableStateOf(false) }
+    var showOptions by remember { mutableStateOf(false) }
+    var showPinned by remember { mutableStateOf(false) }
+    var showGroup by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var showExtras by remember { mutableStateOf(false) }
+    var showPollCreate by remember { mutableStateOf(false) }
+    var openPoll by remember { mutableStateOf<String?>(null) }
+    var showEvents by remember { mutableStateOf(false) }
+    var showTopics by remember { mutableStateOf(false) }
+    var showGallery by remember { mutableStateOf(false) }
+    var showAlbum by remember { mutableStateOf(false) }
+    val pinned by vm.pinned.collectAsStateWithLifecycle()
+    val reactions by vm.reactions.collectAsStateWithLifecycle()
     val removing by vm.removing.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
@@ -137,6 +155,7 @@ fun ChatScreen(convKey: String, onBack: () -> Unit) {
         }
     }
     LaunchedEffect(nearTop, messages.size) { if (nearTop) vm.loadOlder() }
+    LaunchedEffect(messages.firstOrNull()?.id) { vm.sendReadReceipt() }
     LaunchedEffect(messages.firstOrNull()?.id) {
         if (listState.firstVisibleItemIndex <= 2 && !listState.isScrollInProgress) listState.scrollToItem(0)
     }
@@ -164,6 +183,7 @@ fun ChatScreen(convKey: String, onBack: () -> Unit) {
                     if (muted) "Unmute" else "Mute",
                     { vm.toggleMute() },
                 )
+                PadIcon(Icons.Default.MoreVert, "More", { showOptions = true })
                 PadIcon(Icons.Default.Delete, "Delete", { confirmDelete = true })
             })
         },
@@ -303,30 +323,95 @@ fun ChatScreen(convKey: String, onBack: () -> Unit) {
     }
 
     selected?.let { m ->
-        val liked = vm.myId in m.likeList()
-        val first = remember { FocusRequester() }
-        LaunchedEffect(Unit) { delay(100); runCatching { first.requestFocus() } }
-        PadDialog(onDismiss = { selected = null }) {
-            if (m.text.isNotBlank()) {
-                Text(m.text, style = MaterialTheme.typography.bodySmall, maxLines = 4)
-            }
-            PadButton(
-                if (liked) "Unlike" else "Like",
-                { vm.toggleLike(m); selected = null },
-                Modifier.fillMaxWidth().focusRequester(first),
+        MessageActionsDialog(
+            m = m,
+            mine = m.senderId == vm.myId,
+            liked = vm.myId in m.likeList(),
+            pinned = pinned.any { it.id == m.id },
+            onDismiss = { selected = null },
+            onLike = { vm.toggleLike(m); selected = null },
+            onOpenImage = { url -> openUrl(ctx, url); selected = null },
+            onCopy = { clipboard.setText(AnnotatedString(m.text)); selected = null },
+            onEdit = { editing = m; selected = null },
+            onDelete = { deleting = m; selected = null },
+            onPin = { vm.togglePin(m); selected = null },
+            onReact = { reacting = m; selected = null },
+            onReactions = { vm.loadReactions(m); seeReactions = true; selected = null },
+            onPoll = { id -> openPoll = id; selected = null },
+        )
+    }
+
+    editing?.let { m ->
+        TextPromptDialog("Edit message", m.text, "Save", { editing = null }) { vm.editMessage(m, it); editing = null }
+    }
+    deleting?.let { m ->
+        ConfirmDialog("Delete this message for everyone?", "Delete", { deleting = null }) { vm.deleteMessage(m); deleting = null }
+    }
+    reacting?.let { m ->
+        ReactionPickerDialog({ reacting = null }) { vm.react(m, it); reacting = null }
+    }
+    if (seeReactions) {
+        ListDialog("Reactions", reactions, "No reactions yet.") { seeReactions = false }
+    }
+    if (showPinned) {
+        ListDialog(
+            "Pinned messages",
+            pinned.map { (if (it.name.isNotBlank()) it.name + ": " else "") + it.preview() },
+            "Nothing is pinned.",
+        ) { showPinned = false }
+    }
+    if (confirmClear) {
+        ConfirmDialog("Clear this chat's history? It is removed from your account.", "Clear", { confirmClear = false }) {
+            vm.clearHistory()
+            confirmClear = false
+        }
+    }
+    if (showGroup) GroupSettingsDialog(vm) { showGroup = false }
+    if (showPollCreate) {
+        FormDialog(
+            title = "New poll",
+            hints = listOf("Question", "Option 1", "Option 2", "Option 3 (optional)", "Option 4 (optional)"),
+            required = 3,
+            confirmLabel = "Create",
+            onDismiss = { showPollCreate = false },
+        ) { v ->
+            vm.createPoll(v[0], v.drop(1).filter { it.isNotBlank() })
+            showPollCreate = false
+        }
+    }
+    openPoll?.let { id -> PollDialog(vm, id) { openPoll = null } }
+    if (showEvents) EventsDialog(vm) { showEvents = false }
+    if (showTopics) TopicsDialog(vm) { showTopics = false }
+    if (showGallery) GalleryDialog(vm) { showGallery = false }
+    if (showAlbum) {
+        TextPromptDialog("Album name", "", "Create", { showAlbum = false }) { vm.createAlbum(it); showAlbum = false }
+    }
+    if (showExtras) {
+        conv?.let { c ->
+            ExtrasDialog(
+                conv = c,
+                onDismiss = { showExtras = false },
+                onPoll = { showPollCreate = true; showExtras = false },
+                onEvents = { showEvents = true; showExtras = false },
+                onTopics = { showTopics = true; showExtras = false },
+                onGallery = { showGallery = true; showExtras = false },
+                onAlbum = { showAlbum = true; showExtras = false },
             )
-            m.imageList().firstOrNull()?.let { url ->
-                PadButton("Open image", { openUrl(ctx, url); selected = null }, Modifier.fillMaxWidth(), primary = false)
-            }
-            if (m.text.isNotBlank()) {
-                PadButton(
-                    "Copy text",
-                    { clipboard.setText(AnnotatedString(m.text)); selected = null },
-                    Modifier.fillMaxWidth(),
-                    primary = false,
-                )
-            }
-            PadButton("Close", { selected = null }, Modifier.fillMaxWidth(), primary = false)
+        }
+    }
+    if (showOptions) {
+        conv?.let { c ->
+            ChatOptionsDialog(
+                conv = c,
+                onDismiss = { showOptions = false },
+                onPinned = { vm.refreshPinned(); showPinned = true; showOptions = false },
+                onClear = { confirmClear = true; showOptions = false },
+                onGroup = { showGroup = true; showOptions = false },
+                onBlock = { vm.block(true); showOptions = false },
+                onUnblock = { vm.block(false); showOptions = false },
+                onPinChat = { vm.togglePinChat(); showOptions = false },
+                onExtras = { showExtras = true; showOptions = false },
+            )
         }
     }
 }

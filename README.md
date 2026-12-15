@@ -73,8 +73,25 @@ Open a chat and press the trash icon, or focus a chat in the list and press **Cl
 
 | Chat type | What happens |
 | --- | --- |
-| **Group** | **Leave group** removes you from it. The creator can't leave; they can use **Delete for everyone** instead |
-| **Direct message** | GroupMe's API can't delete direct chats, so the chat is **hidden in this app** and its local copy is cleared. The other person keeps theirs, and the chat comes back if either of you sends a new message |
+| **Group** | **Leave group** removes you from it (`POST /groups/{id}/memberships/destroy`). The creator can't leave; they can use **Delete for everyone** instead |
+| **Direct message** | The chat is deleted from your account (`DELETE /chats/{id}`) and its local copy is cleared. The other person keeps theirs, and the chat comes back if either of you sends a new message |
+
+## 🧰 More chat actions
+
+Based on the [GroupMe API docs](https://github.com/Yitz890/GroupMe_Docs.Github.io) and the request bodies in [JMTDI/GroupMe_Docs](https://github.com/JMTDI/GroupMe_Docs).
+
+| Where | Action |
+| --- | --- |
+| **Message** (press OK on it) | Like, React, See reactions, Pin / Unpin, Copy, and for your own messages Edit and Delete |
+| **Chat** (⋮ in the top bar) | Pinned messages, Clear history, Block / Unblock (direct chats), Group settings (groups) |
+| **Group settings** | Rename, your nickname, members (make or remove admin, make owner, remove), join requests, copy or reset the share link |
+| **Chat ⋮ → Polls, events, gallery…** | Create a poll (open it from its message to vote or end it), events (create, RSVP, delete), topics (list, create, rename, mute, delete), gallery images, create an album |
+| **Chat ⋮** | Pin chat to top (also synced to GroupMe) |
+| **Settings** | Edit my name |
+| **Group settings → Banned members** | Unban; members can also be banned from their page |
+| **Chat list** (⋮ in the top bar) | Mark all read, Former groups (rejoin), Join group by link |
+
+Opening a chat sends a read receipt, and read positions and pinned chats are synced from GroupMe. Muting a group is also sent to GroupMe. Reactions are read from the message itself. If GroupMe rejects a request you will see its HTTP error.
 
 ## 🔋 Background messages
 
