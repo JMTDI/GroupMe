@@ -22,7 +22,17 @@ Flip phones, keypad phones, tiny screens: everything works with a D-pad.
   </tr>
 </table>
 
-> Screenshots are from a 240x320 keypad phone. On bigger screens the layout simply gets roomier.
+New in this version (illustrative mock-ups, not real captures):
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/screenshots/chats-pinned.png" width="240" alt="Chat list with pinned chats and unread counts"><br><sub><b>Pinned chats</b><br>pins, unread badges, ⋮ menu</sub></td>
+    <td align="center"><img src="docs/screenshots/message-actions.png" width="240" alt="Message actions"><br><sub><b>Message actions</b><br>react, pin, edit, delete</sub></td>
+    <td align="center"><img src="docs/screenshots/chat-options.png" width="240" alt="Chat options"><br><sub><b>Chat options</b><br>pins, polls, group settings</sub></td>
+  </tr>
+</table>
+
+> The first row is from a 240x320 keypad phone. On bigger screens the layout simply gets roomier.
 
 ---
 
