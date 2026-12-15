@@ -18,7 +18,11 @@ data class UserDto(
 )
 
 @Serializable
-data class Attachment(val type: String = "", val url: String? = null)
+data class Attachment(
+    val type: String = "",
+    val url: String? = null,
+    @SerialName("poll_id") val pollId: String? = null,
+)
 
 @Serializable
 data class PreviewDto(
@@ -30,6 +34,7 @@ data class PreviewDto(
 @Serializable
 data class GroupMsgInfo(
     val count: Int = 0,
+    @SerialName("last_message_id") val lastMessageId: String? = null,
     @SerialName("last_message_created_at") val lastMessageCreatedAt: Long = 0,
     val preview: PreviewDto? = null,
 )
@@ -41,6 +46,7 @@ data class MemberDto(
     @SerialName("user_id") val userId: String,
     val nickname: String? = null,
     @SerialName("image_url") val imageUrl: String? = null,
+    val roles: List<String> = emptyList(),
 )
 
 @Serializable
@@ -48,11 +54,14 @@ data class GroupDto(
     val id: String,
     val name: String? = null,
     @SerialName("image_url") val imageUrl: String? = null,
+    val description: String? = null,
+    @SerialName("share_url") val shareUrl: String? = null,
     @SerialName("creator_user_id") val creatorUserId: String? = null,
     @SerialName("created_at") val createdAt: Long = 0,
     @SerialName("updated_at") val updatedAt: Long = 0,
     val messages: GroupMsgInfo? = null,
     val members: List<MemberDto> = emptyList(),
+    @SerialName("unread_count") val unreadCount: Int? = null,
 )
 
 @Serializable
@@ -60,7 +69,19 @@ data class ChatDto(
     @SerialName("updated_at") val updatedAt: Long = 0,
     @SerialName("last_message") val lastMessage: MessageDto? = null,
     @SerialName("other_user") val otherUser: UserDto,
+    @SerialName("unread_count") val unreadCount: Int? = null,
 )
+
+@Serializable
+data class ReactionDto(
+    val code: String? = null,
+    val type: String? = null,
+    @SerialName("user_ids") val userIds: List<String> = emptyList(),
+)
+
+/** The message's full reaction list after reacting. */
+@Serializable
+data class ReactionsResp(val reactions: List<ReactionDto> = emptyList())
 
 /** Used for both group messages and direct messages (and push payloads). */
 @Serializable
@@ -77,6 +98,7 @@ data class MessageDto(
     val system: Boolean = false,
     @SerialName("favorited_by") val favoritedBy: List<String> = emptyList(),
     val attachments: List<Attachment> = emptyList(),
+    val reactions: List<ReactionDto> = emptyList(),
 ) {
     val sender: String get() = senderId ?: userId ?: ""
 }
@@ -143,3 +165,97 @@ data class MemberAdd(
 
 @Serializable
 data class AddMembersBody(val members: List<MemberAdd>)
+
+/** Observed edit body: bare text and attachments, not wrapped in "message". */
+@Serializable
+data class EditMessageBody(val text: String, val attachments: List<Attachment>? = null)
+
+@Serializable
+data class LikeIcon(val type: String, val code: String)
+
+@Serializable
+data class ReactionBody(@SerialName("like_icon") val likeIcon: LikeIcon)
+
+@Serializable
+data class UpdateGroupBody(val name: String? = null, val description: String? = null)
+
+@Serializable
+data class RoleBody(val role: String)
+
+@Serializable
+data class OwnerChange(@SerialName("group_id") val groupId: String, @SerialName("owner_id") val ownerId: String)
+
+@Serializable
+data class ChangeOwnersBody(val requests: List<OwnerChange>)
+
+@Serializable
+data class NicknameChange(val nickname: String)
+
+@Serializable
+data class NicknameBody(val membership: NicknameChange)
+
+/** Minutes; left out entirely (an empty body) to mute "always", as the official app does. */
+@Serializable
+data class MuteBody(val duration: Int? = null)
+
+@Serializable
+data class ApprovalBody(val approval: String, @SerialName("membership_ids") val membershipIds: List<Long>)
+
+@Serializable
+data class JoinBody(@SerialName("share_token") val shareToken: String)
+
+@Serializable
+data class ReadReceiptBody(@SerialName("last_read_message_id") val lastReadMessageId: String)
+
+@Serializable
+data class Receipt(
+    @SerialName("conversation_id") val conversationId: String,
+    @SerialName("last_read_message_id") val lastReadMessageId: String? = null,
+)
+
+@Serializable
+data class ReceiptsResp(val receipts: List<Receipt> = emptyList())
+
+@Serializable
+data class PinnedIdsResp(@SerialName("pinned_conversation_ids") val ids: List<String> = emptyList())
+
+/** Group ids and "a+b" direct-chat keys, mixed in one list. */
+@Serializable
+data class PinnedConversationsBody(@SerialName("pinned_conversation_ids") val ids: List<String>)
+
+@Serializable
+data class ProfileName(val name: String)
+
+@Serializable
+data class ProfileBody(val user: ProfileName)
+
+@Serializable
+data class PollOptionBody(val title: String)
+
+@Serializable
+data class CreatePollBody(
+    val subject: String,
+    val options: List<PollOptionBody>,
+    val expiration: Long,
+    val type: String,
+    val visibility: String,
+)
+
+@Serializable
+data class CreateEventBody(
+    val name: String,
+    @SerialName("start_at") val startAt: String,
+    @SerialName("end_at") val endAt: String,
+    @SerialName("is_all_day") val isAllDay: Boolean,
+    @SerialName("end_at_set") val endAtSet: Boolean,
+    val timezone: String,
+    val description: String? = null,
+    @SerialName("scheduled_call") val scheduledCall: Boolean,
+    val reminders: List<Int>,
+)
+
+@Serializable
+data class TopicBody(val topic: String, val description: String = "")
+
+@Serializable
+data class TitleBody(val title: String)

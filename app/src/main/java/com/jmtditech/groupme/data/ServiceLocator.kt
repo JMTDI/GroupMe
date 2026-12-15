@@ -37,7 +37,7 @@ object ServiceLocator {
         appContext = ctx.applicationContext
         prefs = Prefs(appContext)
         db = Room.databaseBuilder(appContext, AppDatabase::class.java, "groupme.db")
-            .addMigrations(MIGRATION_3_4)
+            .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
             .fallbackToDestructiveMigration()
             .build()
 

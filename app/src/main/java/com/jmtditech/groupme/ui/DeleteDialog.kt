@@ -14,8 +14,8 @@ import com.jmtditech.groupme.data.Repository
 import kotlinx.coroutines.delay
 
 /**
- * Confirmation for removing a chat. Groups can be left (or deleted for everyone by their creator); GroupMe's API
- * can't delete direct chats, so those are only removed from this app. Focus starts on Cancel.
+ * Confirmation for removing a chat. Groups can be left (or deleted for everyone by their creator); direct chats
+ * are deleted from your own chat list. Focus starts on Cancel.
  */
 @Composable
 fun DeleteDialog(
@@ -35,8 +35,8 @@ fun DeleteDialog(
         )
         Text(
             if (isGroup) "You will stop receiving its messages. The group carries on for everyone else."
-            else "This removes the chat from this app. GroupMe doesn't let apps delete direct messages, so the other " +
-                "person keeps their copy, and the chat comes back if either of you sends a new message.",
+            else "This deletes the chat from your account. The other person keeps their copy, and the chat comes " +
+                "back if either of you sends a new message.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

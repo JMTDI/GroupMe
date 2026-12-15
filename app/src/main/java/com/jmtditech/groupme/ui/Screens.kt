@@ -26,7 +26,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -167,6 +169,10 @@ fun ConversationListScreen(
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val removing by vm.removing.collectAsStateWithLifecycle()
     var toDelete by remember { mutableStateOf<ConversationEntity?>(null) }
+    var showMore by remember { mutableStateOf(false) }
+    var showFormer by remember { mutableStateOf(false) }
+    var showJoin by remember { mutableStateOf(false) }
+    val former by vm.former.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
     val firstRow = remember { FocusRequester() }
@@ -198,10 +204,49 @@ fun ConversationListScreen(
         )
     }
 
+    if (showMore) {
+        val first = remember { FocusRequester() }
+        LaunchedEffect(Unit) { delay(100); runCatching { first.requestFocus() } }
+        PadDialog(onDismiss = { showMore = false }) {
+            PadButton("Mark all read", { vm.markAllRead(); showMore = false }, Modifier.fillMaxWidth().focusRequester(first), primary = false)
+            PadButton("Former groups", { vm.loadFormerGroups(); showFormer = true; showMore = false }, Modifier.fillMaxWidth(), primary = false)
+            PadButton("Join group by link", { showJoin = true; showMore = false }, Modifier.fillMaxWidth(), primary = false)
+            PadButton("Close", { showMore = false }, Modifier.fillMaxWidth(), primary = false)
+        }
+    }
+    if (showJoin) {
+        TextPromptDialog("Paste the group's invite link", "", "Join", { showJoin = false }) { link ->
+            showJoin = false
+            vm.joinByLink(link, onOpen)
+        }
+    }
+    if (showFormer) {
+        val first = remember { FocusRequester() }
+        LaunchedEffect(Unit) { delay(100); runCatching { first.requestFocus() } }
+        PadDialog(onDismiss = { showFormer = false }) {
+            Text("Former groups", style = MaterialTheme.typography.titleSmall)
+            val groups = former
+            when {
+                groups == null -> Text("Loading…", style = MaterialTheme.typography.bodySmall)
+                groups.isEmpty() -> Text("No former groups.", style = MaterialTheme.typography.bodySmall)
+                else -> groups.forEach { g ->
+                    PadButton(
+                        "Rejoin " + (g.name ?: "group"),
+                        { showFormer = false; vm.rejoin(g, onOpen) },
+                        Modifier.fillMaxWidth(),
+                        primary = false,
+                    )
+                }
+            }
+            PadButton("Close", { showFormer = false }, Modifier.fillMaxWidth().focusRequester(first), primary = false)
+        }
+    }
+
     Scaffold(
         topBar = {
             CompactBar(title = "Chats", actions = {
                 PadIcon(Icons.Default.Add, "New chat", onNew)
+                PadIcon(Icons.Default.MoreVert, "More", { showMore = true })
                 PadIcon(Icons.Default.Refresh, "Refresh", { vm.refresh() })
                 PadIcon(Icons.Default.Search, "Search", onSearch)
                 PadIcon(Icons.Default.Settings, "Settings", onSettings)
@@ -264,6 +309,7 @@ private fun ConversationRow(c: ConversationEntity, modifier: Modifier, onDelete:
         Column(horizontalAlignment = Alignment.End) {
             if (!compact) Text(formatTime(ctx, c.lastAt), style = MaterialTheme.typography.labelSmall)
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (c.pinned) Icon(Icons.Default.PushPin, "Pinned", Modifier.padding(end = 2.dp).width(14.dp))
                 if (c.muted) Icon(Icons.Default.NotificationsOff, "Muted", Modifier.padding(end = 2.dp).width(14.dp))
                 if (c.unread > 0) Badge { Text(if (c.unread > 99) "99+" else c.unread.toString()) }
             }
@@ -338,15 +384,25 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val updateMessage by vm.updateMessage.collectAsStateWithLifecycle()
     val updateInfo by vm.updateInfo.collectAsStateWithLifecycle()
     var confirmSignOut by remember { mutableStateOf(false) }
+    var editName by remember { mutableStateOf(false) }
+    var displayName by remember { mutableStateOf(vm.userName) }
     val first = remember { FocusRequester() }
     LaunchedEffect(Unit) { delay(150); runCatching { first.requestFocus() } }
+
+    if (editName) {
+        TextPromptDialog("Your name", displayName, "Save", { editName = false }) { name ->
+            editName = false
+            vm.updateProfile(name) { displayName = name }
+        }
+    }
 
     Scaffold(topBar = { CompactBar("Settings", onBack = onBack) }) { pad ->
         Column(
             Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("Signed in as ${vm.userName.ifBlank { "you" }}", style = MaterialTheme.typography.titleSmall)
+            Text("Signed in as ${displayName.ifBlank { "you" }}", style = MaterialTheme.typography.titleSmall)
+            PadButton("Edit my name", { editName = true }, Modifier.fillMaxWidth(), primary = false)
 
             SettingRow(
                 "Notifications", "Show a notification for new messages", notif,
